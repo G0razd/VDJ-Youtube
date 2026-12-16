@@ -6,6 +6,7 @@
 #include <filesystem>
 #include "json.hpp"
 #include "resource.h"
+#include "ytDlp.h"
 
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "user32.lib")
@@ -15,6 +16,30 @@ namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 HINSTANCE g_hInst = NULL;
+
+namespace
+{
+	const int OutdatedYtDlpDays = 14;
+	const auto YtDlpCheckInterval = std::chrono::minutes(10);
+	const auto YtDlpRetryInterval = std::chrono::minutes(1);
+
+	std::wstring ToWide(const std::string &text, UINT codePage)
+	{
+		const int length = MultiByteToWideChar(codePage, 0, text.data(), (int)text.size(), NULL, 0);
+		std::wstring wide(length, L'\0');
+		MultiByteToWideChar(codePage, 0, text.data(), (int)text.size(), &wide[0], length);
+		return wide;
+	}
+
+	std::string PathToUtf8(const std::string &path)
+	{
+		const std::wstring wide = ToWide(path, CP_ACP);
+		const int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), (int)wide.size(), NULL, 0, NULL, NULL);
+		std::string utf8(length, '\0');
+		WideCharToMultiByte(CP_UTF8, 0, wide.data(), (int)wide.size(), &utf8[0], length, NULL, NULL);
+		return utf8;
+	}
+}
 
 BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID)
 {
@@ -51,7 +76,10 @@ VdjYoutube::VdjYoutube() : m_workerRunning(true)
 
 VdjYoutube::~VdjYoutube()
 {
-	m_workerRunning = false;
+	{
+		std::lock_guard<std::mutex> lock(m_queueMutex);
+		m_workerRunning = false;
+	}
 	m_queueCv.notify_all();
 	if (m_workerThread.joinable())
 		m_workerThread.join();
@@ -67,7 +95,7 @@ HRESULT VDJ_API VdjYoutube::OnGetPluginInfo(TVdjPluginInfo8 *infos)
 	infos->PluginName = "Youtube";
 	infos->Author = "g0razd";
 	infos->Description = "YouTube Source with Caching";
-	infos->Version = "1.1";
+	infos->Version = "1.5";
 	infos->Flags = 0;
 
 	// Load icon from resource
@@ -85,10 +113,11 @@ ULONG VDJ_API VdjYoutube::Release()
 HRESULT VDJ_API VdjYoutube::OnSearch(const char *searchString, IVdjTracksList *tracksList)
 {
 	m_stopSearch = false;
-	std::string cmd = "\"" + GetYtDlpPath() + "\" --flat-playlist -j --no-warnings \"ytsearch20:" + searchString + "\"";
+	const CommandResult result = RunYtDlp({"--flat-playlist", "-j", "--no-warnings", std::string("ytsearch20:") + searchString});
+	if (result.exitCode != 0)
+		Log("Search failed: " + DescribeFailure(result));
 
-	std::string output = ExecCmd(cmd.c_str());
-	std::istringstream iss(output);
+	std::istringstream iss(result.output);
 	std::string line;
 
 	while (std::getline(iss, line) && !m_stopSearch)
@@ -145,14 +174,10 @@ HRESULT VDJ_API VdjYoutube::GetStreamUrl(const char *uniqueId, IVdjString &url, 
 	// Not cached, stream it and queue download
 	QueueDownload(uniqueId);
 
-	// For streaming, we need a single URL with both audio and video.
-	// "bestvideo+bestaudio" returns two URLs, which VDJ might not handle correctly (black screen/no audio).
-	// So we prefer pre-merged formats like 22 (720p) or 18 (360p).
-	std::string cmd = "\"" + GetYtDlpPath() + "\" -f \"22/18/best[ext=mp4]\" -g \"" + uniqueId + "\"";
-	std::string output = ExecCmd(cmd.c_str());
+	const CommandResult result = RunYtDlp({"-f", ytdlp::StreamFormat(), "--no-warnings", "-g", ytdlp::VideoUrl(uniqueId)});
 
 	std::string cleanUrl;
-	std::istringstream iss(output);
+	std::istringstream iss(result.output);
 	std::string line;
 	while (std::getline(iss, line))
 	{
@@ -168,8 +193,9 @@ HRESULT VDJ_API VdjYoutube::GetStreamUrl(const char *uniqueId, IVdjString &url, 
 
 	if (cleanUrl.empty())
 	{
-		errorMessage = "Failed to get stream URL";
-		Log("GetStreamUrl failed for: " + std::string(uniqueId) + " Output: " + output);
+		const std::string reason = "YouTube: " + DescribeFailure(result);
+		errorMessage = reason.c_str();
+		Log("GetStreamUrl failed for: " + std::string(uniqueId) + " Reason: " + reason);
 		return E_FAIL;
 	}
 
@@ -240,9 +266,11 @@ HRESULT VDJ_API VdjYoutube::GetFolder(const char *folderUniqueId, IVdjTracksList
 	}
 
 	// folderUniqueId is the URL
-	std::string cmd = "\"" + GetYtDlpPath() + "\" --flat-playlist -j --no-warnings \"" + folderUniqueId + "\"";
-	std::string output = ExecCmd(cmd.c_str());
-	std::istringstream iss(output);
+	const CommandResult result = RunYtDlp({"--flat-playlist", "-j", "--no-warnings", folderUniqueId});
+	if (result.exitCode != 0)
+		Log("Playlist failed: " + DescribeFailure(result));
+
+	std::istringstream iss(result.output);
 	std::string line;
 
 	while (std::getline(iss, line))
@@ -278,6 +306,11 @@ HRESULT VDJ_API VdjYoutube::GetFolder(const char *folderUniqueId, IVdjTracksList
 HRESULT VDJ_API VdjYoutube::GetContextMenu(const char *uniqueId, IVdjContextMenu *contextMenu)
 {
 	contextMenu->add("Download Now");
+
+	std::lock_guard<std::mutex> lock(m_queueMutex);
+	const auto failure = m_downloadFailures.find(uniqueId);
+	if (failure != m_downloadFailures.end())
+		contextMenu->add(("Last download failed: " + failure->second).c_str());
 	return S_OK;
 }
 
@@ -304,9 +337,8 @@ HRESULT VDJ_API VdjYoutube::OnFolderContextMenu(const char *folderUniqueId, size
 		// Spawn a thread to parse playlist and queue items
 		std::thread([this, url]()
 					{
-            std::string cmd = "\"" + GetYtDlpPath() + "\" --flat-playlist -j --no-warnings \"" + url + "\"";
-            std::string output = ExecCmd(cmd.c_str());
-            std::istringstream iss(output);
+            const CommandResult result = RunYtDlp({"--flat-playlist", "-j", "--no-warnings", url});
+            std::istringstream iss(result.output);
             std::string line;
             while (std::getline(iss, line)) {
                 try {
@@ -351,70 +383,65 @@ void VdjYoutube::DownloadWorker()
 			m_downloadQueue.pop();
 		}
 
-		if (IsCached(task.id))
-			continue;
+		const std::string failure = IsCached(task.id) ? "" : Download(task);
 
-		// Save metadata if we have it
-		if (!task.title.empty())
-		{
-			SaveMetadata(task.id, task.title, task.artist, task.duration, task.source);
-		}
-
-		std::string finalFile = GetCacheFilePath(task.id);
-		std::string tempFile = finalFile + ".tmp";
-		std::string format;
-		std::string cmd;
-
-		if (HasFfmpeg())
-		{
-			// If ffmpeg is available, we can merge best video and audio (up to 1080p)
-			// Force merge to mp4 container to ensure VDJ compatibility
-			format = "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best";
-			cmd = "\"" + GetYtDlpPath() + "\" -f \"" + format + "\" --merge-output-format mp4 --force-overwrites -o \"" + tempFile + "\" \"" + task.id + "\"";
-		}
+		std::lock_guard<std::mutex> lock(m_queueMutex);
+		m_queuedIds.erase(task.id);
+		if (failure.empty())
+			m_downloadFailures.erase(task.id);
 		else
-		{
-			// Fallback to single file formats if no ffmpeg
-			format = "22/18/best[ext=mp4]/best";
-			cmd = "\"" + GetYtDlpPath() + "\" -f \"" + format + "\" --force-overwrites -o \"" + tempFile + "\" \"" + task.id + "\"";
-		}
-
-		Log("Starting download for: " + task.id + " -> " + tempFile);
-		// Run download (blocking in this thread)
-		std::string output = ExecCmd(cmd.c_str());
-		Log("Download finished for: " + task.id);
-
-		// Verify download success
-		HANDLE hFile = CreateFileA(tempFile.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-		if (hFile != INVALID_HANDLE_VALUE)
-		{
-			LARGE_INTEGER size;
-			if (GetFileSizeEx(hFile, &size) && size.QuadPart > 1024)
-			{
-				// Download successful
-				CloseHandle(hFile);
-				// Rename temp to final
-				MoveFileExA(tempFile.c_str(), finalFile.c_str(), MOVEFILE_REPLACE_EXISTING);
-				Log("Download verified and renamed to: " + finalFile);
-			}
-			else
-			{
-				// File too small or empty, delete it
-				CloseHandle(hFile);
-				DeleteFileA(tempFile.c_str());
-				std::string metaPath = m_cachePath + "\\" + task.id + ".json";
-				DeleteFileA(metaPath.c_str());
-				Log("Download failed (too small): " + task.id);
-			}
-		}
-		else
-		{
-			// File not found, delete metadata
-			std::string metaPath = m_cachePath + "\\" + task.id + ".json";
-			DeleteFileA(metaPath.c_str());
-			Log("Download failed (file not found): " + task.id + " Output: " + output);
-		}
+			m_downloadFailures[task.id] = failure;
 	}
+}
+
+std::string VdjYoutube::Download(const DownloadTask &task)
+{
+	if (!task.title.empty())
+		SaveMetadata(task.id, task.title, task.artist, task.duration, task.source);
+
+	const std::string finalFile = GetCacheFilePath(task.id);
+	const std::string tempFile = m_cachePath + "\\" + task.id + ".download.mp4";
+	const bool canMerge = HasFfmpeg();
+
+	std::vector<std::string> arguments = {"-f", ytdlp::DownloadFormat(canMerge), "--no-warnings", "--force-overwrites"};
+	if (canMerge)
+		arguments.insert(arguments.end(), {"--merge-output-format", "mp4", "--ffmpeg-location", PathToUtf8(m_pluginPath)});
+	arguments.insert(arguments.end(), {"-o", PathToUtf8(tempFile), ytdlp::VideoUrl(task.id)});
+
+	Log("Starting download for: " + task.id);
+	const CommandResult result = RunYtDlp(arguments);
+
+	std::string failure;
+	if (result.exitCode != 0)
+		failure = DescribeFailure(result);
+	else if (!ytdlp::IsMp4File(tempFile))
+		failure = "the downloaded file is not a playable MP4";
+	else if (!MoveFileExA(tempFile.c_str(), finalFile.c_str(), MOVEFILE_REPLACE_EXISTING))
+		failure = "the file could not be saved to the cache folder";
+
+	if (failure.empty())
+	{
+		Log("Download saved to: " + finalFile);
+		return "";
+	}
+
+	RemoveDownloadLeftovers(task.id);
+	Log("Download failed: " + task.id + " Reason: " + failure);
+	return failure;
+}
+
+void VdjYoutube::RemoveDownloadLeftovers(const std::string &id)
+{
+	const std::string prefix = id + ".download.";
+	std::vector<fs::path> leftovers;
+	std::error_code error;
+	for (const auto &entry : fs::directory_iterator(m_cachePath, error))
+	{
+		if (entry.path().filename().wstring().rfind(ToWide(prefix, CP_UTF8), 0) == 0)
+			leftovers.push_back(entry.path());
+	}
+	for (const auto &path : leftovers)
+		fs::remove(path, error);
 }
 
 void VdjYoutube::QueueDownload(const std::string &id, const std::string &title, const std::string &artist, int duration, const std::string &source)
@@ -447,44 +474,101 @@ std::string VdjYoutube::GetYtDlpPath()
 	return "yt-dlp";
 }
 
-std::string VdjYoutube::ExecCmd(const char *cmd)
+VdjYoutube::CommandResult VdjYoutube::RunYtDlp(const std::vector<std::string> &arguments)
 {
-	std::string result;
+	std::vector<std::string> allArguments = {"--encoding", "utf-8"};
+	allArguments.insert(allArguments.end(), arguments.begin(), arguments.end());
+
+	const int generation = m_ytDlpGeneration;
+	const CommandResult result = Execute(ytdlp::CommandLine(PathToUtf8(GetYtDlpPath()), allArguments));
+	if (result.exitCode == 0 || !m_workerRunning || !RefreshYtDlp(generation) || !m_workerRunning)
+		return result;
+	return Execute(ytdlp::CommandLine(PathToUtf8(GetYtDlpPath()), allArguments));
+}
+
+bool VdjYoutube::RefreshYtDlp(int failedGeneration)
+{
+	std::lock_guard<std::mutex> lock(m_ytDlpMutex);
+	if (m_ytDlpGeneration != failedGeneration)
+		return true;
+
+	const auto now = std::chrono::steady_clock::now();
+	if (now < m_nextYtDlpCheck || !fs::exists(m_pluginPath + "\\yt-dlp.exe"))
+		return false;
+	m_nextYtDlpCheck = now + YtDlpCheckInterval;
+	m_ytDlpNote.clear();
+
+	const std::string program = PathToUtf8(GetYtDlpPath());
+	const std::string before = Execute(ytdlp::CommandLine(program, {"--version"})).output;
+	SYSTEMTIME today;
+	GetSystemTime(&today);
+	const std::optional<int> age = ytdlp::VersionAgeInDays(before, today.wYear, today.wMonth, today.wDay);
+	if (age && *age <= OutdatedYtDlpDays)
+		return false;
+
+	Log("Updating yt-dlp, installed version: " + before);
+	const CommandResult update = Execute(ytdlp::CommandLine(program, {"-U"}));
+	const std::string after = Execute(ytdlp::CommandLine(program, {"--version"})).output;
+	if (update.exitCode == 0 && after != before)
+	{
+		Log("Updated yt-dlp to: " + after);
+		++m_ytDlpGeneration;
+		return true;
+	}
+
+	if (update.exitCode != 0)
+	{
+		m_nextYtDlpCheck = now + YtDlpRetryInterval;
+		m_ytDlpNote = " (yt-dlp.exe is out of date and could not be updated)";
+	}
+	Log("yt-dlp was not updated: " + update.output);
+	return false;
+}
+
+std::string VdjYoutube::DescribeFailure(const CommandResult &result)
+{
+	if (!result.started)
+		return "yt-dlp.exe could not be started, check that it is in the plugin folder";
+
+	std::lock_guard<std::mutex> lock(m_ytDlpMutex);
+	return ytdlp::FailureReason(result.output) + m_ytDlpNote;
+}
+
+VdjYoutube::CommandResult VdjYoutube::Execute(const std::string &commandLine)
+{
+	CommandResult result;
+	static std::mutex inheritableHandles;
+	std::unique_lock<std::mutex> handlesLock(inheritableHandles);
 	HANDLE hPipeRead, hPipeWrite;
 	SECURITY_ATTRIBUTES saAttr = {sizeof(SECURITY_ATTRIBUTES), NULL, TRUE};
 
 	if (!CreatePipe(&hPipeRead, &hPipeWrite, &saAttr, 0))
-		return "";
+		return result;
+	SetHandleInformation(hPipeRead, HANDLE_FLAG_INHERIT, 0);
 
-	STARTUPINFOA si = {sizeof(STARTUPINFOA)};
+	STARTUPINFOW si = {sizeof(STARTUPINFOW)};
 	si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
 	si.hStdOutput = hPipeWrite;
 	si.hStdError = hPipeWrite; // Capture stderr too
 	si.wShowWindow = SW_HIDE;
 
 	PROCESS_INFORMATION pi = {0};
-	char cmdLine[2048];
-	strcpy_s(cmdLine, cmd);
+	std::wstring wideCommandLine = ToWide(commandLine, CP_UTF8);
 
-	if (CreateProcessA(NULL, cmdLine, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
+	result.started = CreateProcessW(NULL, &wideCommandLine[0], NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi) != FALSE;
+	CloseHandle(hPipeWrite);
+	handlesLock.unlock();
+	if (result.started)
 	{
-		CloseHandle(hPipeWrite); // Close write end in parent
-
-		char buffer[128];
+		char buffer[4096];
 		DWORD bytesRead;
-		while (ReadFile(hPipeRead, buffer, sizeof(buffer) - 1, &bytesRead, NULL) && bytesRead > 0)
-		{
-			buffer[bytesRead] = '\0';
-			result += buffer;
-		}
+		while (ReadFile(hPipeRead, buffer, sizeof(buffer), &bytesRead, NULL) && bytesRead > 0)
+			result.output.append(buffer, bytesRead);
 
 		WaitForSingleObject(pi.hProcess, INFINITE);
+		GetExitCodeProcess(pi.hProcess, &result.exitCode);
 		CloseHandle(pi.hProcess);
 		CloseHandle(pi.hThread);
-	}
-	else
-	{
-		CloseHandle(hPipeWrite);
 	}
 	CloseHandle(hPipeRead);
 	return result;
