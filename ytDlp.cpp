@@ -1,5 +1,4 @@
 #include "ytDlp.h"
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -82,7 +81,9 @@ namespace ytdlp
 	std::optional<int> VersionAgeInDays(const std::string &version, int year, int month, int day)
 	{
 		int versionYear, versionMonth, versionDay;
-		if (std::sscanf(version.c_str(), "%4d.%2d.%2d", &versionYear, &versionMonth, &versionDay) != 3)
+		char dot;
+		std::istringstream parts(version);
+		if (!(parts >> versionYear >> dot >> versionMonth >> dot >> versionDay))
 			return std::nullopt;
 		return static_cast<int>(DaysFromCivil(year, month, day) - DaysFromCivil(versionYear, versionMonth, versionDay));
 	}

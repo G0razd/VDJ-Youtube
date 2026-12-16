@@ -20,6 +20,7 @@ HINSTANCE g_hInst = NULL;
 namespace
 {
 	const int OutdatedYtDlpDays = 14;
+	const auto YtDlpCheckInterval = std::chrono::minutes(10);
 
 	std::wstring ToWide(const std::string &text, UINT codePage)
 	{
@@ -74,7 +75,10 @@ VdjYoutube::VdjYoutube() : m_workerRunning(true)
 
 VdjYoutube::~VdjYoutube()
 {
-	m_workerRunning = false;
+	{
+		std::lock_guard<std::mutex> lock(m_queueMutex);
+		m_workerRunning = false;
+	}
 	m_queueCv.notify_all();
 	if (m_workerThread.joinable())
 		m_workerThread.join();
@@ -400,7 +404,7 @@ std::string VdjYoutube::Download(const DownloadTask &task)
 
 	std::vector<std::string> arguments = {"-f", ytdlp::DownloadFormat(canMerge), "--no-warnings", "--force-overwrites"};
 	if (canMerge)
-		arguments.insert(arguments.end(), {"--merge-output-format", "mp4"});
+		arguments.insert(arguments.end(), {"--merge-output-format", "mp4", "--ffmpeg-location", PathToUtf8(m_pluginPath)});
 	arguments.insert(arguments.end(), {"-o", PathToUtf8(tempFile), ytdlp::VideoUrl(task.id)});
 
 	Log("Starting download for: " + task.id);
@@ -421,7 +425,6 @@ std::string VdjYoutube::Download(const DownloadTask &task)
 	}
 
 	RemoveDownloadLeftovers(task.id);
-	DeleteFileA((m_cachePath + "\\" + task.id + ".json").c_str());
 	Log("Download failed: " + task.id + " Reason: " + failure);
 	return failure;
 }
@@ -472,28 +475,27 @@ std::string VdjYoutube::GetYtDlpPath()
 
 VdjYoutube::CommandResult VdjYoutube::RunYtDlp(const std::vector<std::string> &arguments)
 {
-	int generation;
-	CommandResult result;
-	{
-		std::shared_lock<std::shared_mutex> lock(m_ytDlpMutex);
-		generation = m_ytDlpGeneration;
-		result = Execute(ytdlp::CommandLine(PathToUtf8(GetYtDlpPath()), arguments));
-	}
-	if (result.exitCode == 0 || !RefreshYtDlp(generation))
-		return result;
+	std::vector<std::string> allArguments = {"--encoding", "utf-8"};
+	allArguments.insert(allArguments.end(), arguments.begin(), arguments.end());
 
-	std::shared_lock<std::shared_mutex> lock(m_ytDlpMutex);
-	return Execute(ytdlp::CommandLine(PathToUtf8(GetYtDlpPath()), arguments));
+	const int generation = m_ytDlpGeneration;
+	const CommandResult result = Execute(ytdlp::CommandLine(PathToUtf8(GetYtDlpPath()), allArguments));
+	if (result.exitCode == 0 || !m_workerRunning || !RefreshYtDlp(generation))
+		return result;
+	return Execute(ytdlp::CommandLine(PathToUtf8(GetYtDlpPath()), allArguments));
 }
 
 bool VdjYoutube::RefreshYtDlp(int failedGeneration)
 {
-	std::unique_lock<std::shared_mutex> lock(m_ytDlpMutex);
+	std::lock_guard<std::mutex> lock(m_ytDlpMutex);
 	if (m_ytDlpGeneration != failedGeneration)
 		return true;
-	if (m_ytDlpUpdateTried || !fs::exists(m_pluginPath + "\\yt-dlp.exe"))
+
+	const auto now = std::chrono::steady_clock::now();
+	if (now < m_nextYtDlpCheck || !fs::exists(m_pluginPath + "\\yt-dlp.exe"))
 		return false;
-	m_ytDlpUpdateTried = true;
+	m_nextYtDlpCheck = now + YtDlpCheckInterval;
+	m_ytDlpNote.clear();
 
 	const std::string program = PathToUtf8(GetYtDlpPath());
 	const std::string before = Execute(ytdlp::CommandLine(program, {"--version"})).output;
@@ -514,7 +516,7 @@ bool VdjYoutube::RefreshYtDlp(int failedGeneration)
 	}
 
 	if (update.exitCode != 0)
-		m_ytDlpNote = " (yt-dlp.exe is outdated and could not update itself, replace it in the plugin folder)";
+		m_ytDlpNote = " (yt-dlp.exe is out of date and could not be updated)";
 	Log("yt-dlp was not updated: " + update.output);
 	return false;
 }
@@ -522,15 +524,17 @@ bool VdjYoutube::RefreshYtDlp(int failedGeneration)
 std::string VdjYoutube::DescribeFailure(const CommandResult &result)
 {
 	if (!result.started)
-		return "yt-dlp.exe is missing from the plugin folder";
+		return "yt-dlp.exe could not be started, check that it is in the plugin folder";
 
-	std::shared_lock<std::shared_mutex> lock(m_ytDlpMutex);
+	std::lock_guard<std::mutex> lock(m_ytDlpMutex);
 	return ytdlp::FailureReason(result.output) + m_ytDlpNote;
 }
 
 VdjYoutube::CommandResult VdjYoutube::Execute(const std::string &commandLine)
 {
 	CommandResult result;
+	static std::mutex inheritableHandles;
+	std::unique_lock<std::mutex> handlesLock(inheritableHandles);
 	HANDLE hPipeRead, hPipeWrite;
 	SECURITY_ATTRIBUTES saAttr = {sizeof(SECURITY_ATTRIBUTES), NULL, TRUE};
 
@@ -549,6 +553,7 @@ VdjYoutube::CommandResult VdjYoutube::Execute(const std::string &commandLine)
 
 	result.started = CreateProcessW(NULL, &wideCommandLine[0], NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi) != FALSE;
 	CloseHandle(hPipeWrite);
+	handlesLock.unlock();
 	if (result.started)
 	{
 		char buffer[4096];

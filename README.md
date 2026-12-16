@@ -15,7 +15,7 @@ A powerful VirtualDJ plugin that integrates YouTube searching, streaming, and ca
 *   **Playlist Caching**: Download entire playlists for offline access.
 *   **Metadata**: Saves artist, title, and duration information.
 
-Without `ffmpeg.exe` in the plugin folder, most songs play as audio only, because YouTube rarely offers one file with both sound and picture.
+YouTube rarely offers one file with both sound and picture, so most songs stream as audio only. With `ffmpeg.exe` in the plugin folder, the downloaded copy has the picture too. A song that was downloaded without `ffmpeg.exe` stays audio only until you delete its `.mp4` file from the `Cache` folder.
 
 ## Tech Stack
 

@@ -10,7 +10,7 @@
 #include <atomic>
 #include <set>
 #include <map>
-#include <shared_mutex>
+#include <chrono>
 
 class VdjYoutube : public IVdjPluginOnlineSource
 {
@@ -68,9 +68,9 @@ private:
 		std::string output;
 	};
 
-	std::shared_mutex m_ytDlpMutex;
-	int m_ytDlpGeneration = 0;
-	bool m_ytDlpUpdateTried = false;
+	std::mutex m_ytDlpMutex;
+	std::atomic<int> m_ytDlpGeneration{0};
+	std::chrono::steady_clock::time_point m_nextYtDlpCheck{};
 	std::string m_ytDlpNote;
 
 	void DownloadWorker();

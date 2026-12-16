@@ -11,7 +11,7 @@ namespace
 {
 	int Fail(const std::string &reason)
 	{
-		std::cout << "ERROR: [youtube] " << reason << std::endl;
+		std::cerr << "ERROR: [youtube] " << reason << std::endl;
 		return 1;
 	}
 
@@ -44,15 +44,23 @@ int main(int argc, char **argv)
 	}
 
 	const std::string target = arguments.back();
+	if (target.rfind("ytsearch20:", 0) == 0)
+	{
+		const bool sentAsUnicode = std::wstring(GetCommandLineW()).find(L"Dvo\u0159\u00e1k") != std::wstring::npos;
+		std::cout << "{\"id\": \"interruptedOnce\", \"title\": \"" << (sentAsUnicode ? "Humoresque" : "garbled search") << "\", \"duration\": 180}" << std::endl;
+		return 0;
+	}
 	const std::string videoId = target.substr(target.find("v=") + 2);
 	if (videoId == "needsUpdate" && ReadVersion(folder) != "2099.01.01")
 		return Fail("needsUpdate: Requested format is not available");
 
-	std::string output;
+	std::string output, format;
 	for (size_t i = 0; i + 1 < arguments.size(); ++i)
 	{
 		if (arguments[i] == "-o")
 			output = arguments[i + 1];
+		if (arguments[i] == "-f")
+			format = arguments[i + 1];
 	}
 
 	if (output.empty())
@@ -64,6 +72,15 @@ int main(int argc, char **argv)
 	}
 
 	std::ofstream file(output, std::ios::binary);
+	if (videoId.rfind("slow", 0) == 0)
+		Sleep(5000);
+	if (videoId == "interruptedOnce" && !fs::exists(folder / "interrupted.txt"))
+	{
+		std::ofstream(folder / "interrupted.txt") << "yes";
+		return Fail("interruptedOnce: connection lost");
+	}
+	if (videoId == "merged" && format.find('+') == std::string::npos)
+		return Fail("merged: asked for a single file");
 	if (videoId == "interrupted")
 	{
 		file.write("\0\0\0\x18" "ftypmp42", 12);

@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 - Songs load and download again: YouTube rarely offers one file with both sound and picture any more, so the plugin now falls back to the audio track.
 - Videos whose id starts with a dash can be played and downloaded.
 - Downloads merged with `ffmpeg` are saved instead of being reported as failed.
+- A song starts as soon as its stream is ready, not after its whole background download.
 - A failed download leaves no broken file, and can be tried again without restarting VirtualDJ.
 - Searches with quotes or letters outside the Windows code page work.
 ### Added

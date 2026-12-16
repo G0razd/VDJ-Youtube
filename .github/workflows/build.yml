@@ -20,5 +20,5 @@ jobs:
         with:
           name: YoutubePlugin
           path: |
-            build/Release/*.dll
-            build/Release/*.exe
+            build/Release/YoutubePlugin.dll
+            build/Release/pluginProbe.exe
