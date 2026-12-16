@@ -43,6 +43,9 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+	if (arguments[0] != "--encoding" || arguments[1] != "utf-8")
+		return Fail("output would not be UTF-8");
+
 	const std::string target = arguments.back();
 	if (target.rfind("ytsearch20:", 0) == 0)
 	{
@@ -54,11 +57,13 @@ int main(int argc, char **argv)
 	if (videoId == "needsUpdate" && ReadVersion(folder) != "2099.01.01")
 		return Fail("needsUpdate: Requested format is not available");
 
-	std::string output, format;
+	std::string output, format, ffmpegFolder;
 	for (size_t i = 0; i + 1 < arguments.size(); ++i)
 	{
 		if (arguments[i] == "-o")
 			output = arguments[i + 1];
+		if (arguments[i] == "--ffmpeg-location")
+			ffmpegFolder = arguments[i + 1];
 		if (arguments[i] == "-f")
 			format = arguments[i + 1];
 	}
@@ -81,6 +86,8 @@ int main(int argc, char **argv)
 	}
 	if (videoId == "merged" && format.find('+') == std::string::npos)
 		return Fail("merged: asked for a single file");
+	if (videoId == "merged" && !fs::exists(fs::path(ffmpegFolder) / "ffmpeg.exe"))
+		return Fail("merged: ffmpeg not found");
 	if (videoId == "interrupted")
 	{
 		file.write("\0\0\0\x18" "ftypmp42", 12);

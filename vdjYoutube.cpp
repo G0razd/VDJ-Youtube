@@ -21,6 +21,7 @@ namespace
 {
 	const int OutdatedYtDlpDays = 14;
 	const auto YtDlpCheckInterval = std::chrono::minutes(10);
+	const auto YtDlpRetryInterval = std::chrono::minutes(1);
 
 	std::wstring ToWide(const std::string &text, UINT codePage)
 	{
@@ -480,7 +481,7 @@ VdjYoutube::CommandResult VdjYoutube::RunYtDlp(const std::vector<std::string> &a
 
 	const int generation = m_ytDlpGeneration;
 	const CommandResult result = Execute(ytdlp::CommandLine(PathToUtf8(GetYtDlpPath()), allArguments));
-	if (result.exitCode == 0 || !m_workerRunning || !RefreshYtDlp(generation))
+	if (result.exitCode == 0 || !m_workerRunning || !RefreshYtDlp(generation) || !m_workerRunning)
 		return result;
 	return Execute(ytdlp::CommandLine(PathToUtf8(GetYtDlpPath()), allArguments));
 }
@@ -516,7 +517,10 @@ bool VdjYoutube::RefreshYtDlp(int failedGeneration)
 	}
 
 	if (update.exitCode != 0)
+	{
+		m_nextYtDlpCheck = now + YtDlpRetryInterval;
 		m_ytDlpNote = " (yt-dlp.exe is out of date and could not be updated)";
+	}
 	Log("yt-dlp was not updated: " + update.output);
 	return false;
 }
