@@ -15,6 +15,8 @@ A powerful VirtualDJ plugin that integrates YouTube searching, streaming, and ca
 *   **Playlist Caching**: Download entire playlists for offline access.
 *   **Metadata**: Saves artist, title, and duration information.
 
+Without `ffmpeg.exe` in the plugin folder, most songs play as audio only, because YouTube rarely offers one file with both sound and picture.
+
 ## Tech Stack
 
 *   **Language**: C++17
@@ -45,6 +47,22 @@ A powerful VirtualDJ plugin that integrates YouTube searching, streaming, and ca
 5.  **Stream**: Drag a song to a deck to play it immediately.
 6.  **Download**: Right-click a song and select **Download Now** to cache it.
 7.  **History**: Expand the "History" folder to see your downloaded tracks.
+
+## Troubleshooting
+
+*   **The Youtube source is missing**: VirtualDJ supports online source plugins only for Pro users. Log in to your VirtualDJ account in *Settings > Licenses* and check that a Pro licence is shown.
+*   **A song does not load**: the message says why. The plugin updates an outdated `yt-dlp.exe` by itself; if it cannot, replace the file in the plugin folder with the [latest one](https://github.com/yt-dlp/yt-dlp/releases/latest).
+*   **A download failed**: right-click the song again to see the reason. Details are in `vdj_youtube_debug.log` in the plugin folder.
+
+## Building
+
+```
+cmake -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+The plugin must be built with Visual Studio: a MinGW build has a different class layout and VirtualDJ cannot use it. `build\Release\pluginProbe.exe <full path of Youtube.dll> search|stream|download <text or video id>` tries a built plugin without VirtualDJ.
 
 ## Support
 

@@ -9,6 +9,8 @@
 #include <condition_variable>
 #include <atomic>
 #include <set>
+#include <map>
+#include <shared_mutex>
 
 class VdjYoutube : public IVdjPluginOnlineSource
 {
@@ -57,8 +59,23 @@ private:
 	std::atomic<bool> m_workerRunning;
 	std::thread m_workerThread;
 	std::set<std::string> m_queuedIds;
+	std::map<std::string, std::string> m_downloadFailures;
+
+	struct CommandResult
+	{
+		bool started = false;
+		DWORD exitCode = 1;
+		std::string output;
+	};
+
+	std::shared_mutex m_ytDlpMutex;
+	int m_ytDlpGeneration = 0;
+	bool m_ytDlpUpdateTried = false;
+	std::string m_ytDlpNote;
 
 	void DownloadWorker();
+	std::string Download(const DownloadTask &task);
+	void RemoveDownloadLeftovers(const std::string &id);
 	void QueueDownload(const std::string &id, const std::string &title = "", const std::string &artist = "", int duration = 0, const std::string &source = "search");
 	bool IsCached(const std::string &id);
 	std::string GetCacheFilePath(const std::string &id);
@@ -66,7 +83,10 @@ private:
 	bool HasFfmpeg();
 
 	// Helpers
-	std::string ExecCmd(const char *cmd);
+	CommandResult RunYtDlp(const std::vector<std::string> &arguments);
+	bool RefreshYtDlp(int failedGeneration);
+	std::string DescribeFailure(const CommandResult &result);
+	static CommandResult Execute(const std::string &commandLine);
 	void Log(const std::string &message);
 
 	void SaveMetadata(const std::string &id, const std::string &title, const std::string &artist, int duration, const std::string &source);

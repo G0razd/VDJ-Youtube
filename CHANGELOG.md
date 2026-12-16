@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5] - Unreleased
+### Fixed
+- Songs load and download again: YouTube rarely offers one file with both sound and picture any more, so the plugin now falls back to the audio track.
+- Videos whose id starts with a dash can be played and downloaded.
+- Downloads merged with `ffmpeg` are saved instead of being reported as failed.
+- A failed download leaves no broken file, and can be tried again without restarting VirtualDJ.
+- Searches with quotes or letters outside the Windows code page work.
+### Added
+- The reason a song could not be loaded or downloaded is shown instead of a general error.
+- When YouTube refuses a request and the bundled `yt-dlp.exe` is more than 14 days old, the plugin updates it once and tries again.
+
 ## [1.4] - 2025-12-30
 ### Fixed
 - Fixed "Download Now" causing playback errors by downloading to a temporary file first.
