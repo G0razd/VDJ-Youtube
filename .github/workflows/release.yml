@@ -12,7 +12,7 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
 
       - name: Download yt-dlp
         run: |
@@ -33,7 +33,7 @@ jobs:
           Compress-Archive -Path release\* -DestinationPath YoutubePlugin.zip
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3
         with:
           files: YoutubePlugin.zip
         env:
